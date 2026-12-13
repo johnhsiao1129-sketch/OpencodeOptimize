@@ -150,9 +150,57 @@ test('extractJsonBlock: 首个匹配本身合法 → 结果不变 (不回归)', 
   // 正文没有字面量干扰时, 行为与修复前完全一致
   const text = '前面文字 ```json\n{"a":1}\n``` 后面文字'
   assert.deepEqual(extractJsonBlock(text), { a: 1 })
-  // 干扰存在但首个匹配仍合法 → 仍取首个
+  // 干扰存在但只有一个合法块 → 结果不变
   const both = '提到 ```json 字面量\n```json\n{"a":2}\n```\n'
   assert.deepEqual(extractJsonBlock(both), { a: 2 })
+})
+
+// ── v5.9.0 两段式: 预演块(stage=draft, 开头) + 摘要正文 + 定稿块(stage=final, 结尾) ──
+test('extractJsonBlock: 两段式 → 只取定稿版 (stage=final)', () => {
+  const text = [
+    '```json',
+    '{"stage":"draft","simple":[{"scope":"project","text":"预演条目","suggestGlobal":false}],"usedEntries":[]}',
+    '```',
+    '## Objective',
+    '- 摘要正文',
+    '```json',
+    '{"stage":"final","simple":[{"scope":"project","text":"定稿条目","suggestGlobal":false}],"usedEntries":["dde3440a"]}',
+    '```',
+  ].join('\n')
+  const r = extractJsonBlock(text)
+  assert.ok(r, '必须能解出 JSON')
+  assert.equal(r.stage, 'final')
+  assert.equal(r.simple.length, 1)
+  assert.equal(r.simple[0].text, '定稿条目')
+  assert.deepEqual(r.usedEntries, ['dde3440a'])
+})
+
+test('extractJsonBlock: 只有预演版 → 不取 (宁可不存也不存错)', () => {
+  const text = '```json\n{"stage":"draft","simple":[{"scope":"project","text":"预演条目"}]}\n```'
+  assert.equal(extractJsonBlock(text), null)
+})
+
+test('extractJsonBlock: 无 stage 标记 → 取最后一个块 (定稿在尾部)', () => {
+  const text = '```json\n{"simple":[{"text":"A"}]}\n```\n摘要正文\n```json\n{"simple":[{"text":"B"}]}\n```'
+  const r = extractJsonBlock(text)
+  assert.equal(r.simple.length, 1)
+  assert.equal(r.simple[0].text, 'B')
+})
+
+test('parseReviewOutput: 两段式输出 → 只取定稿版条目', () => {
+  const stdout = [
+    '```json',
+    '{"stage":"draft","simple":[{"scope":"project","text":"预演工作内容"}],"usedEntries":[]}',
+    '```',
+    '## Objective',
+    '- 摘要正文',
+    '```json',
+    '{"stage":"final","simple":[{"scope":"project","text":"真经验"}],"usedEntries":[]}',
+    '```',
+  ].join('\n')
+  const r = parseReviewOutput(stdout)
+  assert.equal(r.simple.length, 1)
+  assert.equal(r.simple[0].text, '真经验')
 })
 
 test('parseReviewOutput: simple/complex/usedEntries 解析 + suggestGlobal 判定', () => {
@@ -537,6 +585,20 @@ test('buildCompactionInjection: 返回 user role 注入消息 (含项目上下�
   assert.match(inj.content[0].text, /现有自有条目数[：:]\s*2/)
 })
 
+test('buildCompactionInjection: 把项目 + 全局 AGENTS.md 已有条目原文塞进提示词 (黑名单)', () => {
+  const { deps, mem } = makeDeps({
+    tag: 'ci-blacklist',
+    content: '> **项目概述**: 我的项目\n- [2026-01-01] 旧规则 A\n- [2026-01-01] 旧规则 B',
+  })
+  mem.write(join(deps.directory, 'g-AGENTS.md'), '# 全局\n- 回复必须用中文\n- 改动前先报备')
+  const r = createExperienceReviewer(deps)
+  const text = r.buildCompactionInjection().content[0].text
+  assert.match(text, /旧规则 A/)
+  assert.match(text, /旧规则 B/)
+  assert.match(text, /回复必须用中文/)
+  assert.match(text, /改动前先报备/)
+})
+
 test('buildCompactionInjection: 项目禁用 → null', () => {
   const { deps } = makeDeps({ tag: 'ci-disabled' })
   deps.write(
@@ -648,18 +710,22 @@ test('ensureRecycleReminder: 清理标准与写入侧同一把尺子 (v5.6: 只�
   const msg = { role: 'user', content: [{ type: 'text', text: 'hi' }] }
   r.ensureRecycleReminder({ messages: [msg] })
   const text = msg.content[1].text
-  // 清理标准 = 写入侧同一把尺子 (v5.7.0: 摘要自检 + agent-vs-work)
+  // 清理标准 = 写入侧同一把尺子 (v5.7.0: 摘要自检 + agent-vs-work; v5.11.0: 三行式 + 长效定义)
   assert.match(text, /唯一判据\(与写入侧同一把尺子\)/)
-  assert.match(text, /这条讲的是「你\(agent\)以后该怎么做」, 还是「这件事该做成什么样」/)
-  assert.match(text, /前者才留, 后者一律删/)
+  assert.match(text, /这条讲的是哪一类/)
+  assert.match(text, /「你\(agent\)以后该怎么做」→ 留/)
+  assert.match(text, /只对当前任务有效的不留/)
+  assert.match(text, /「这件事该做成什么样」→ 一律删/)
   assert.match(text, /领域\/数据\/接口规则/)
   assert.match(text, /本次会话做过\/讨论过\/总结出来的具体内容/)
   assert.match(text, /换了说法也算/)
   assert.match(text, /换个任务就作废/)
-  assert.match(text, /只有这类才留/)
+  assert.match(text, /「用户是谁 \/ 这个项目是干什么 \/ 长期成立的前提」→ 留/)
+  assert.match(text, /只有这几类才留/)
   assert.match(text, /用户对你做事方式的普适约束/)
   assert.match(text, /用户对你工作习惯的长期评价/)
   assert.match(text, /跨任务重复犯且造成实际损失/)
+  assert.match(text, /长效定义/)
   // 同义去重 + 外部注入块保护
   assert.match(text, /措辞不同也算同义/)
   assert.match(text, /不要动 <!-- XXX:START\/END --> 这类外部注入块/)
@@ -1000,17 +1066,29 @@ test('extractionInstructionForCompact: 含 T0/T1/T2 分级 + 工作内容禁项 
   assert.match(text, /T1 用户对你「工作习惯」的长期评价/)
   assert.match(text, /T2 你自己跨任务重复犯且造成实际损失/)
   assert.match(text, /不是同一处改两遍/)
+  // v5.9.0: 两段式 —— 预演块(draft, 开头) + 摘要正文 + 定稿块(final, 结尾); 插件只取定稿版
+  assert.match(text, /预演版/)
+  assert.match(text, /定稿版/)
+  assert.match(text, /"stage":"draft"/)
+  assert.match(text, /"stage":"final"/)
+  assert.match(text, /输出顺序：预演版 ```json``` 块（"stage":"draft"）→ 摘要正文 → 定稿版 ```json``` 块（"stage":"final"）/)
   // v5.7.0: 判据 = 对照自己刚写的摘要 (客观参照物; 不问模型"以后还用得上吗" —— 它一律答"会")
-  assert.match(text, /先自检：你刚写的摘要 = 本次任务的内容/)
-  assert.match(text, /跟摘要里已经写过的内容说的是同一件事/)
+  // v5.10.0: 参照物收窄到摘要的任务事实段 (Objective/Decisions/Work State); Requirements 段是用户要求, 不算工作内容
+  assert.match(text, /跟摘要里 \*\*Objective \/ Decisions \/ Work State\*\* 里写的\*\*任务事实\*\*说的是同一件事/)
   assert.match(text, /换了说法也算/)
   assert.match(text, /心跳改成 60 秒/)
   assert.match(text, /工作内容，丢弃，不许写成经验/)
-  // v5.6.4: 主体判据仍在 (挡领域规则: "不能有游离的边")
-  assert.match(text, /唯一判据：这条讲的是「你（agent）以后该怎么做」，还是「这件事该做成什么样」/)
-  assert.match(text, /前者才是经验/)
+  assert.match(text, /Requirements 段.*命中它\*\*不算\*\*/s)
+  // v5.6.4: 主体判据仍在 (挡领域规则: "不能有游离的边"); v5.11.0: 判据三行式 + 适用范围筛 + 长效定义
+  assert.match(text, /唯一判据：这条讲的是哪一类/)
+  assert.match(text, /「你（agent）以后该怎么做」→ 可存/)
+  assert.match(text, /只对当前任务有效的不存/)
+  assert.match(text, /对未来所有类似任务都成立的才存/)
+  assert.match(text, /「这件事该做成什么样」→ 不可存/)
   assert.match(text, /领域\/数据\/接口规则/)
-  assert.match(text, /都是工作内容，一个字都不存/)
+  assert.match(text, /「用户是谁 \/ 这个项目是干什么 \/ 长期成立的前提」→ 可存/)
+  assert.match(text, /长效定义/)
+  assert.match(text, /只记用户原话说过的，不许自己推断/)
   // 主观的"以后还会用吗"问法不许复活
   assert.doesNotMatch(text, /凡是换个任务就作废的/)
   assert.doesNotMatch(text, /不管它披着任务、纠正、表扬、批评还是技术结论的皮/)
@@ -1024,4 +1102,26 @@ test('extractionInstructionForCompact: 含 T0/T1/T2 分级 + 工作内容禁项 
   assert.doesNotMatch(text, /0~2 条皆可/)
   assert.doesNotMatch(text, /宁缺毋滥/)
   assert.doesNotMatch(text, /四类口径/)
+})
+
+// ── v5.10.0: 划素材边界 + 已有条目黑名单 + 两段式兜底 ──
+test('extractionInstructionForCompact(v5.10.0): 素材边界 + 黑名单 + 两段式兜底', () => {
+  const { text } = extractionInstructionForCompact('我的项目', 3, {
+    project: ['旧规则 A：一次只解决一个问题'],
+    global: ['回复必须用中文'],
+  }).content[0]
+  // 1. 素材边界: 只有"用户这次实际说的话"是素材
+  assert.match(text, /素材边界/)
+  assert.match(text, /候选只能来自\*\*本次对话里用户实际说的话\*\*/)
+  assert.match(text, /AGENTS\.md（全局或项目）里的条目.*不是素材/s)
+  assert.match(text, /系统提示词/)
+  assert.match(text, /自己抄自己，不许做/)
+  // 2. 黑名单: 已有条目原文列出 + 一律不许再写
+  assert.match(text, /黑名单/)
+  assert.match(text, /旧规则 A：一次只解决一个问题/)
+  assert.match(text, /回复必须用中文/)
+  assert.match(text, /一律不许再写/)
+  // 3. 两段式兜底: 定稿版不许照抄预演版
+  assert.match(text, /定稿版必须与预演版不同/)
+  assert.doesNotMatch(text, /仅供参考，不限制提取/)
 })

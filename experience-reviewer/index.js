@@ -9,8 +9,8 @@
  *   v5 完全不调子进程: 借 compact 的模型调用顺便做经验提取
  *     1. ctx.session.hook('compaction', cb) 在 opencode 调 compact 摘要模型前注入提取指令
  *     2. opencode 在我们的追加之后, 再 append 自己的 summary prompt
- *     3. 模型一次性输出 summary + JSON 经验条目 (同一段文本)
- *     4. ctx.event.subscribe() 监听 session.compaction.ended, 拿 data.text → 解析 JSON
+ *     3. 模型输出 预演块(draft) + summary + 定稿块(final) (同一段文本, v5.9.0 两段式)
+ *     4. ctx.event.subscribe() 监听 session.compaction.ended, 拿 data.text → 只解析定稿块
  *     5. plugin 自己 parseReviewOutput → writeSimpleEntries → AGENTS.md
  *     ✓ 零额外模型调用 (搭 compact 便车) / 不受 free tier 拦截 / 几百 K 也能跑
  *     ⚠️ 节奏由 compact 决定 (token 阈值触发, 实测约 140k; 短会话永不提取)
@@ -114,6 +114,9 @@ const SIMPLE_MAX_PER_BATCH =
 
 /** 近重复阈值 (2-gram Jaccard): 字面去重 (`existing.includes`) 拦不住同义改写 */
 const NEAR_DUP_THRESHOLD = 0.55
+
+/** 黑名单 (给模型看的已有条目原文) 每个来源最多列多少行 —— 超出只报条数, 插件侧 near-dup 兜底全量 */
+const MAX_BLACKLIST_LINES = 30
 
 /** cursor 文件: 每项目 .experience-reviewer/experience-cursor.json */
 const CURSOR_FILE = join('.experience-reviewer', 'experience-cursor.json')
@@ -381,28 +384,57 @@ function recycleTargetCount() {
 }
 
 /**
+ * 取出 AGENTS.md 里的经验条目正文 (剥掉 `- ` / `[建议全局]` / 日期戳), 供提示词做黑名单。
+ * 与 countMdEntries 同口径: 排除外部注入块 (`<!-- XXX:START -->` .. `<!-- XXX:END -->`)。
+ */
+function extractMdEntryTexts(content) {
+  const out = []
+  let inExternal = false
+  for (const line of String(content || '').split('\n')) {
+    if (EXTERNAL_BLOCK_START_RE.test(line)) {
+      inExternal = true
+      continue
+    }
+    if (EXTERNAL_BLOCK_END_RE.test(line)) {
+      inExternal = false
+      continue
+    }
+    if (inExternal) continue
+    const t = line.trim()
+    if (!t.startsWith('- ')) continue
+    const body = stripEntryStamp(t)
+    if (body.length >= 3) out.push(body)
+  }
+  return out
+}
+
+/**
  * 从 subagent / compact stdout 提取 JSON 块 (容错: 可能带前后缀/代码块)。
  *
  * ⚠️ v5 起输入是 compact 摘要全文, 摘要正文可能提到 "```json" 字面量
  *    (如用户需求里写 "末尾附 ```json 块") → 首个 ``` 匹配会从正文那个字面量
  *    一路吞到真正 JSON 块的结束围栏, 切出的 { } 中段是散文, JSON.parse 抛错
  *    被静默吞掉 → 整批经验丢失 (实测 v5 时代 66 次压缩丢 13 批)。
- *    修法: 保留"首个匹配"为首选 (行为不变), 失败再依次试"最后一个 ```json 块"。
+ *    修法: 依次试所有 ```json 块, 从后往前 (正文里的字面量在前, 真 JSON 块在后)。
  *    798 个历史摘要实测: 现状可解的批次结果零变化, 额外救回 14 批 85 条。
+ *
+ * v5.9.0 两段式: compact 输出 = 预演块(stage=draft, 开头) + 摘要正文 + 定稿块(stage=final, 结尾)
+ *    只取定稿版: 优先 stage=final 的块; 无 stage 标记时取最后一个块 (定稿在尾部);
+ *    只有预演块 → 不取 (宁可不存, 也不存预演版这种未定稿的内容)。
  */
 function extractJsonBlock(text) {
   if (typeof text !== 'string' || !text.trim()) return null
-  const codeBlock = text.match(/```(?:json)?\s*([\s\S]*?)```/)
-  const candidates = []
-  if (codeBlock) candidates.push(codeBlock[1])
-  else candidates.push(text)
-  // 回退候选: 所有 ```json 块, 从后往前试 (正文里的字面量在前, 真 JSON 块在后)
-  const marks = [...text.matchAll(/```json/g)].map((m) => m.index)
-  for (let k = marks.length - 1; k >= 0; k -= 1) {
-    const start = marks[k]
-    const close = text.indexOf('```', start + 7)
-    candidates.push(close === -1 ? text.slice(start + 7) : text.slice(start + 7, close))
+  const blocks = []
+  for (const m of text.matchAll(/```(?:json)?/g)) {
+    const start = m.index
+    const open = m[0].length
+    const close = text.indexOf('```', start + open)
+    blocks.push(close === -1 ? text.slice(start + open) : text.slice(start + open, close))
   }
+  const finals = blocks.filter((b) => /"stage"\s*:\s*"final"/.test(b))
+  const nonDraft = blocks.filter((b) => !/"stage"\s*:\s*"draft"/.test(b))
+  const candidates = [...finals, ...nonDraft.slice().reverse()]
+  if (!blocks.length) candidates.push(text)
   for (const candidate of candidates) {
     const s = candidate.indexOf('{')
     const e = candidate.lastIndexOf('}')
@@ -440,45 +472,86 @@ function parseReviewOutput(stdout) {
 
 /**
  * v5 compact 提取指令 (追加到 opencode 给 compact 模型看的 messages 末尾)。
- * opencode 之后会再追加 summary prompt, 模型一次性输出 summary + JSON 块。
+ * opencode 之后会再追加 summary prompt, 模型一次性输出 预演块(draft) + summary + 定稿块(final)。
  *
  * 设计要点:
  *   - 不要求 read 工具 (compact 进程内调用, 没工具; 改由 plugin 端
  *     `writeSimpleEntries` 的 `existing.includes(text)` 兜底去重)
  *   - KV cache: 指令固定文本在前缀外追加, 不破坏 transcript 的 KV cache 复用
  *     (compact 的 transcript 来自项目主会话, 与插件无关; 我们追加的是固定段)
+ *
+ * v5.10.0 加了"素材边界"和"已有条目黑名单":
+ *   病根 = opencode 把全局+项目 AGENTS.md 全文注入 system prompt → 模型写摘要时把里面的规则
+ *   抄进摘要的 Requirements 段 → 提取环节把 Requirements 当对话素材 → 写回 AGENTS.md → 闭环。
+ *   实测 (2026-11-16/17, spec-dialog 会话): 4 条候选逐字来自项目 AGENTS.md 第 8/16/17/18/21 条。
+ *   修法 = ① 明确"只有用户这次实际说的话是素材"; ② 把已有条目原文列成黑名单, 模型能逐条对照。
+ *
+ * v5.11.0 判据改三行式 (T0/T1/T2 分级不动, 不新增 T 级):
+ *   ① "以后该怎么做" → 可存, 但只对当前任务有效的不存 (适用范围筛: 换个完全不同的任务就不成立 → 丢);
+ *   ② "该做成什么样" → 不可存; ③ 长效定义 (用户是谁/项目干什么/长期前提) → 可存, 只记用户原话。
  */
-function extractionInstructionForCompact(projectOverview = '', entryCount = 0) {
+function extractionInstructionForCompact(projectOverview = '', entryCount = 0, existing = { project: [], global: [] }) {
+  // 黑名单: 每个来源最多列 MAX_BLACKLIST_LINES 行 (超出只报条数; 插件侧 near-dup 仍兜底全量)
+  const blacklist = []
+  const addList = (label, list) => {
+    const arr = Array.isArray(list) ? list.filter(Boolean) : []
+    if (!arr.length) return
+    blacklist.push(label + '：')
+    for (const t of arr.slice(0, MAX_BLACKLIST_LINES)) blacklist.push('- ' + t)
+    if (arr.length > MAX_BLACKLIST_LINES) {
+      blacklist.push(`（还有 ${arr.length - MAX_BLACKLIST_LINES} 条，同样不许再写）`)
+    }
+  }
+  addList('项目 AGENTS.md 已有条目', existing.project)
+  addList('全局 AGENTS.md 已有条目', existing.global)
+
   const text =
-    '【附加任务 · 必须完成 · 不可省略】在你即将给出的对话摘要之后，必须额外输出一段 fenced ```json 代码块，列出本对话中值得沉淀为经验的条目。\n' +
+    '【附加任务 · 必须完成 · 不可省略】你要输出两段 fenced ```json 代码块：\n' +
+    '① 预演版：放在对话摘要的最前面（此刻你还没写摘要，判断依据只能是原始对话）。\n' +
+    '② 定稿版：放在对话摘要的最后面（写完摘要后，用摘要做重合度检查、修正后的最终名单）。\n' +
+    '两个块都必须有，且都带 "stage" 字段：预演版 "stage":"draft"，定稿版 "stage":"final"。\n' +
     '\n' +
     '⚠️ 严禁：\n' +
-    '· 省略 JSON 块 / 用 "无内容" 一句带过 / 把 JSON 塞进摘要正文段落里\n' +
-    '· 只输出 ```json``` 空骨架（必须填入完整 JSON 对象，空也要写 {"simple":[],"usedEntries":[]}）\n' +
-    '· 输出 markdown 解释文字或额外标题，只允许一段纯 ```json``` 块\n' +
+    '· 省略任一个 JSON 块 / 用 "无内容" 一句带过 / 把 JSON 塞进摘要正文段落里\n' +
+    '· 只输出 ```json``` 空骨架（必须填入完整 JSON 对象，空也要写 {"stage":"final","simple":[],"usedEntries":[]}）\n' +
+    '· JSON 块里夹带 markdown 解释文字或额外标题（块内只允许纯 JSON 对象）\n' +
+    '· 定稿版照抄预演版（定稿版必须与预演版不同：一条都不用删就写 "simple":[]）\n' +
     '\n' +
     '格式（外层 ```json 包裹，不要 markdown 多余文本）：\n' +
-    '{"simple":[{"level":"T0","scope":"project","text":"...","suggestGlobal":false}],"usedEntries":["..."]}\n' +
+    '{"stage":"draft","simple":[{"level":"T0","scope":"project","text":"...","suggestGlobal":false}],"usedEntries":["..."]}\n' +
+    '{"stage":"final","simple":[{"level":"T0","scope":"project","text":"...","suggestGlobal":false}],"usedEntries":["..."]}\n' +
+    '\n' +
+    '素材边界（决定哪些能提、哪些不能提，先看这段）：\n' +
+    '· 候选只能来自**本次对话里用户实际说的话**（当前上下文里可见的用户消息中，用户提的要求、偏好、纠正、批评）。\n' +
+    '· AGENTS.md（全局或项目）里的条目、系统提示词与身份说明、MCP/工具说明、之前轮次的摘要正文 —— 这些**不是素材**：\n' +
+    '  它们是"背景和规则"，不是"用户这次说的话"；从它们里提取 = 自己抄自己，不许做。\n' +
+    '· 黑名单（下面这些已经记过了，一律不许再写，换个说法也不许）：\n' +
+    (blacklist.length ? blacklist.join('\n') + '\n' : '（暂无）\n') +
     '\n' +
     '要什么（最多 ' + SIMPLE_MAX_PER_BATCH + ' 条，级别从高到低）：\n' +
     'T0 用户对你做事方式的普适约束：偏好 / 规范 / 红线，尤其是他反复强调的同一件事\n' +
     'T1 用户对你「工作习惯」的长期评价（不是这一次做得好不好）\n' +
     'T2 你自己跨任务重复犯且造成实际损失的错（不是同一处改两遍）\n' +
     '\n' +
-    '先自检：你刚写的摘要 = 本次任务的内容。候选条目跟摘要里已经写过的内容说的是同一件事（换了说法也算 —— 摘要写了"心跳改成 60 秒"，就别再写"用户嫌 3 秒太快、2 分钟太慢"）→ 工作内容，丢弃，不许写成经验。\n' +
-    '唯一判据：这条讲的是「你（agent）以后该怎么做」，还是「这件事该做成什么样」？\n' +
-    '前者才是经验；后者 —— 需求、领域/数据/接口规则、参数取值、方案选型、这次的对错、用户这次的夸奖或纠正 —— 都是工作内容，一个字都不存。\n' +
+    '两阶段：\n' +
+    '· 预演版（开头）：按下面的标准提名候选。此时还没写摘要，判断依据只能是原始对话。\n' +
+    '· 定稿版（结尾）：摘要写完后回头看摘要正文 —— 候选条目跟摘要里 **Objective / Decisions / Work State** 里写的**任务事实**说的是同一件事（换了说法也算 —— 摘要会写"心跳改成 60 秒"，就别再写"用户嫌 3 秒太快、2 分钟太慢"）→ 工作内容，丢弃，不许写成经验；从预演版里删掉它，只保留其余条目写进定稿版。\n' +
+    '  注意：Requirements 段列的是**用户这次提的要求**（也可能混着被抄进去的既有规则），命中它**不算**工作内容 —— 那是素材，不是本次做了什么。\n' +
+    '唯一判据：这条讲的是哪一类？\n' +
+    '· 「你（agent）以后该怎么做」→ 可存；但只对当前任务有效的不存（换个完全不同的任务就不成立），对未来所有类似任务都成立的才存\n' +
+    '· 「这件事该做成什么样」→ 不可存：需求、领域/数据/接口规则、参数取值、方案选型、这次的对错、用户这次的夸奖或纠正\n' +
+    '· 「用户是谁 / 这个项目是干什么 / 长期成立的前提」→ 可存（长效定义；只记用户原话说过的，不许自己推断）\n' +
     '拿不准 → 不存；宁可不存，也不要存错。AGENTS.md 里已有的（措辞不同也算）也不存。\n' +
     '\n' +
     '其他：\n' +
     '1. 单条 ≤' + SIMPLE_MAX_WORDS + ' 词（汉字按字算，英文按单词算，一个标识符算 1 词），≤' + SIMPLE_MAX_CHARS_HARD + ' 字符\n' +
     '2. scope 一律 project；suggestGlobal=true 仅当「跨项目通用偏好」或「工具链通用坑」\n' +
     '3. usedEntries: 本对话明显应用过的已有项目经验条目的前 10 字符（插件侧按项目 AGENTS.md 去重时使用）\n' +
-    '4. 没有够格的条目就写 {"simple":[],"usedEntries":[]}（空数组是正常结果，不要凑数）\n' +
+    '4. 没有够格的条目就写 {"stage":"final","simple":[],"usedEntries":[]}（空数组是正常结果，不要凑数）\n' +
     '5. 当前项目概述：' + (projectOverview || '(无)') + '\n' +
-    '6. 项目 AGENTS.md 现有自有条目数：' + entryCount + '（仅供参考，不限制提取）\n' +
+    '6. 项目 AGENTS.md 现有自有条目数：' + entryCount + '（已有条目见上方黑名单，一律不许再写）\n' +
     '\n' +
-    '输出顺序：先写摘要正文 → 摘要末尾追加独立的 ```json``` 块。JSON 块必须存在、必须填满。'
+    '输出顺序：预演版 ```json``` 块（"stage":"draft"）→ 摘要正文 → 定稿版 ```json``` 块（"stage":"final"）。两个块都必须存在、必须填满。'
   return {
     role: 'user',
     content: [{ type: 'text', text, synthetic: true }],
@@ -631,6 +704,15 @@ function createExperienceReviewer(deps) {
     }
   }
 
+  /** 读某个 AGENTS.md 里的条目正文 (给提示词黑名单用) */
+  function readMdEntryTextsSafe(path) {
+    try {
+      return exists(path) ? extractMdEntryTexts(read(path, 'utf8')) : []
+    } catch {
+      return []
+    }
+  }
+
   /**
    * v5 主入口: 处理一次 session.compaction.ended 事件。
    * 解析 event.data.text → writeSimpleEntries → refreshUsageStamps → cursor 推进。
@@ -697,7 +779,13 @@ function createExperienceReviewer(deps) {
     if (isDisabled()) return null
     const overview = readProjectOverview()
     const entryCount = countMdEntriesSafe()
-    return extractionInstructionForCompact(overview, entryCount)
+    // v5.10.0: 已有条目原文进提示词 (项目 + 全局) —— 模型能逐条对照, 不再重复提名
+    const projectEntries = readMdEntryTextsSafe(join(directory, 'AGENTS.md'))
+    const globalEntries = readMdEntryTextsSafe(globalAgentsPath)
+    return extractionInstructionForCompact(overview, entryCount, {
+      project: projectEntries,
+      global: globalEntries,
+    })
   }
 
   // ── AGENTS.md 写入 (v5 主落点) ──
@@ -938,9 +1026,11 @@ function createExperienceReviewer(deps) {
     const reminder =
       `【${projectName}】AGENTS.md 自有经验条目已达 ${count} 条, 目标压到 ${target} 条以内。\n` +
       `你自处理即可, 不必逐条展开处理过程——可在任务间隙按以下标准顺手处理:\n` +
-      `唯一判据(与写入侧同一把尺子): 这条讲的是「你(agent)以后该怎么做」, 还是「这件事该做成什么样」? 前者才留, 后者一律删\n` +
-      `后者 = 需求、领域/数据/接口规则、参数取值、方案选型、这次的对错、用户这次的夸奖或纠正; 本次会话做过/讨论过/总结出来的具体内容(换了说法也算) —— 换个任务就作废的, 与项目概述重叠的也算\n` +
-      `只有这类才留: 用户对你做事方式的普适约束(尤其反复强调的); 用户对你工作习惯的长期评价; agent 跨任务重复犯且造成实际损失的错\n` +
+      `唯一判据(与写入侧同一把尺子): 这条讲的是哪一类?\n` +
+      `· 「你(agent)以后该怎么做」→ 留; 但只对当前任务有效的不留(换个完全不同的任务就不成立 → 删)\n` +
+      `· 「这件事该做成什么样」→ 一律删: 需求、领域/数据/接口规则、参数取值、方案选型、这次的对错、用户这次的夸奖或纠正; 本次会话做过/讨论过/总结出来的具体内容(换了说法也算) —— 换个任务就作废的, 与项目概述重叠的也算\n` +
+      `· 「用户是谁 / 这个项目是干什么 / 长期成立的前提」→ 留(长效定义; 与项目概述重复的删掉)\n` +
+      `只有这几类才留: 用户对你做事方式的普适约束(尤其反复强调的); 用户对你工作习惯的长期评价; agent 跨任务重复犯且造成实际损失的错; 长效定义\n` +
       `同义重复(说的是同一件事, 措辞不同也算同义)只留一条; 长期未用(时间戳久未刷新, 或无时间戳且创建已久)的优先审查删除, 拿不准的保留。\n` +
       `只处理本项目自己写的条目, 不要动 <!-- XXX:START/END --> 这类外部注入块。\n` +
       `不挤占主任务输出带宽, 不必立刻处理。`
@@ -990,7 +1080,7 @@ const plugin = {
   id: 'opencode-experience-reviewer',
   setup: async (ctx) => {
     debugLog(
-      `setup() STARTED ${MARKER} v5.7.0(summary-selfcheck) maxMdBytes=${MAX_MD_BYTES} maxPerBatch=${SIMPLE_MAX_PER_BATCH} enabled=${ENABLED}`
+      `setup() STARTED ${MARKER} v5.11.0(scope+definition) maxMdBytes=${MAX_MD_BYTES} maxPerBatch=${SIMPLE_MAX_PER_BATCH} enabled=${ENABLED}`
     )
     if (!ENABLED) {
       debugLog('setup() DISABLED (ENABLED=false)')
@@ -1133,6 +1223,7 @@ export {
   queryExperiences,
   // 基础工具 (测试 & 后续使用)
   countMdEntries,
+  extractMdEntryTexts,
   dateStamp,
   stripEntryStamp,
   stampEntryLine,
